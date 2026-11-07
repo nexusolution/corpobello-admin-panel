@@ -1,0 +1,241 @@
+import { getSupabase, isSupabaseConfigured } from '@/lib/supabase/client'
+
+const MEDIA_BUCKET = 'patient-media'
+const SIGNED_URL_TTL_SECONDS = 60 * 60
+
+export type EvolucionStatus = 'borrador' | 'cerrada'
+
+export type EvolucionPhoto = {
+  id: string
+  storagePath: string
+  label: string | null
+  url: string
+}
+
+export type Evolucion = {
+  id: string
+  patientId: string
+  patientName: string | null
+  professionalId: string | null
+  professionalName: string | null
+  calendarEventId: string | null
+  treatmentSlug: string | null
+  sessionDate: string
+  notes: string | null
+  status: EvolucionStatus
+  signedAt: string | null
+  pdfPath: string | null
+  nextFollowup: string | null
+  createdAt: string
+  photos?: EvolucionPhoto[]
+  pdfUrl?: string | null
+}
+
+export type EvolucionDraft = {
+  patientId: string
+  professionalId?: string | null
+  calendarEventId?: string | null
+  treatmentSlug?: string | null
+  sessionDate?: string
+  notes?: string | null
+  nextFollowup?: string | null
+}
+
+const SELECT =
+  'id, patient_id, professional_id, calendar_event_id, treatment_slug, session_date, ' +
+  'notes, status, signed_at, pdf_path, next_followup, created_at, ' +
+  'patient:patient_id (full_name), professional:professional_id (display_name)'
+
+function embedded<T>(rel: T | T[] | null | undefined): T | null {
+  return Array.isArray(rel) ? (rel[0] ?? null) : (rel ?? null)
+}
+
+function mapRow(row: any): Evolucion {
+  return {
+    id: row.id,
+    patientId: row.patient_id,
+    patientName:
+      embedded<{ full_name: string | null }>(row.patient)?.full_name?.trim() || null,
+    professionalId: row.professional_id ?? null,
+    professionalName:
+      embedded<{ display_name: string | null }>(row.professional)?.display_name?.trim() ||
+      null,
+    calendarEventId: row.calendar_event_id ?? null,
+    treatmentSlug: row.treatment_slug ?? null,
+    sessionDate: row.session_date,
+    notes: row.notes ?? null,
+    status: row.status === 'cerrada' ? 'cerrada' : 'borrador',
+    signedAt: row.signed_at ?? null,
+    pdfPath: row.pdf_path ?? null,
+    nextFollowup: row.next_followup ?? null,
+    createdAt: row.created_at,
+  }
+}
+
+export type FollowupState = 'vencido' | 'proximo' | 'programado'
+
+export function followupState(dateStr: string | null): FollowupState | null {
+  if (!dateStr) return null
+  const d = new Date(`${dateStr}T00:00:00`)
+  if (Number.isNaN(d.getTime())) return null
+  const today = new Date()
+  today.setHours(0, 0, 0, 0)
+  const diffDays = Math.round((d.getTime() - today.getTime()) / 86_400_000)
+  if (diffDays < 0) return 'vencido'
+  if (diffDays <= 14) return 'proximo'
+  return 'programado'
+}
+
+type Result<T> = { data: T; error: string | null }
+
+export async function fetchPatientEvoluciones(
+  patientId: string,
+): Promise<Result<Evolucion[]>> {
+  if (!isSupabaseConfigured()) return { data: [], error: null }
+  const { data, error } = await getSupabase()
+    .from('evoluciones')
+    .select(SELECT)
+    .eq('patient_id', patientId)
+    .order('session_date', { ascending: false })
+  if (error) return { data: [], error: error.message }
+  const rows = (data as any[]).map(mapRow)
+  await attachEvolucionPhotos(rows)
+  return { data: rows, error: null }
+}
+
+export async function fetchEvoluciones(): Promise<Result<Evolucion[]>> {
+  if (!isSupabaseConfigured()) return { data: [], error: null }
+  const { data, error } = await getSupabase()
+    .from('evoluciones')
+    .select(SELECT)
+    .order('session_date', { ascending: false })
+  if (error) return { data: [], error: error.message }
+  const rows = (data as any[]).map(mapRow)
+  await attachEvolucionPhotos(rows)
+  return { data: rows, error: null }
+}
+
+export async function createEvolucion(
+  draft: EvolucionDraft,
+): Promise<{ id: string | null; error: string | null }> {
+  if (!isSupabaseConfigured()) return { id: null, error: null }
+  const { data, error } = await getSupabase()
+    .from('evoluciones')
+    .insert({
+      patient_id: draft.patientId,
+      professional_id: draft.professionalId ?? null,
+      calendar_event_id: draft.calendarEventId ?? null,
+      treatment_slug: draft.treatmentSlug ?? null,
+      ...(draft.sessionDate && { session_date: draft.sessionDate }),
+      notes: draft.notes ?? null,
+      next_followup: draft.nextFollowup ?? null,
+      status: 'borrador',
+    })
+    .select('id')
+    .single()
+  if (error) return { id: null, error: error.message }
+  return { id: (data as { id: string }).id, error: null }
+}
+
+export async function updateEvolucion(
+  id: string,
+  patch: Partial<EvolucionDraft>,
+): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const body: Record<string, unknown> = { updated_at: new Date().toISOString() }
+  if (patch.notes !== undefined) body.notes = patch.notes
+  if (patch.treatmentSlug !== undefined) body.treatment_slug = patch.treatmentSlug
+  if (patch.professionalId !== undefined) body.professional_id = patch.professionalId
+  if (patch.calendarEventId !== undefined) body.calendar_event_id = patch.calendarEventId
+  if (patch.sessionDate !== undefined) body.session_date = patch.sessionDate
+  if (patch.nextFollowup !== undefined) body.next_followup = patch.nextFollowup
+  const { error } = await getSupabase().from('evoluciones').update(body).eq('id', id)
+  return { error: error ? error.message : null }
+}
+
+async function attachEvolucionPhotos(rows: Evolucion[]): Promise<void> {
+  const ids = rows.map((r) => r.id)
+  if (ids.length === 0) return
+  try {
+    const { data } = await getSupabase()
+      .from('evolucion_media')
+      .select('id, evolucion_id, storage_path, label')
+      .in('evolucion_id', ids)
+    const media = (data as any[]) ?? []
+
+    const paths = [
+      ...new Set([
+        ...media.map((m) => m.storage_path as string),
+        ...rows.map((r) => r.pdfPath).filter((p): p is string => !!p),
+      ]),
+    ]
+    if (paths.length === 0) return
+
+    const { data: signed } = await getSupabase().storage
+      .from(MEDIA_BUCKET)
+      .createSignedUrls(paths, SIGNED_URL_TTL_SECONDS)
+    const urlByPath = new Map<string, string>()
+    for (const s of signed ?? []) {
+      if (s.signedUrl && s.path) urlByPath.set(s.path, s.signedUrl)
+    }
+
+    const byEvolucion = new Map<string, EvolucionPhoto[]>()
+    for (const m of media) {
+      const url = urlByPath.get(m.storage_path)
+      if (!url) continue
+      const arr = byEvolucion.get(m.evolucion_id) ?? []
+      arr.push({ id: m.id, storagePath: m.storage_path, label: m.label ?? null, url })
+      byEvolucion.set(m.evolucion_id, arr)
+    }
+    for (const r of rows) {
+      r.photos = byEvolucion.get(r.id) ?? []
+      r.pdfUrl = r.pdfPath ? (urlByPath.get(r.pdfPath) ?? null) : null
+    }
+  } catch {
+  }
+}
+
+export async function uploadEvolucionPhoto(
+  evolucionId: string,
+  file: File,
+  label?: string | null,
+): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const ext = (file.name.split('.').pop() || 'jpg').toLowerCase()
+  const path = `evoluciones/${evolucionId}/${crypto.randomUUID()}.${ext}`
+  const { error: upErr } = await getSupabase()
+    .storage.from(MEDIA_BUCKET)
+    .upload(path, file, { contentType: file.type || undefined })
+  if (upErr) return { error: upErr.message }
+  const { error } = await getSupabase()
+    .from('evolucion_media')
+    .insert({ evolucion_id: evolucionId, storage_path: path, label: label ?? null })
+  return { error: error ? error.message : null }
+}
+
+export async function deleteEvolucionMedia(
+  id: string,
+  storagePath: string,
+): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const { error } = await getSupabase().from('evolucion_media').delete().eq('id', id)
+  if (error) return { error: error.message }
+  await getSupabase().storage.from(MEDIA_BUCKET).remove([storagePath])
+  return { error: null }
+}
+
+export async function closeEvolucion(id: string): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const { data: userData } = await getSupabase().auth.getUser()
+  const uid = userData.user?.id ?? null
+  const { error } = await getSupabase()
+    .from('evoluciones')
+    .update({
+      status: 'cerrada',
+      signed_at: new Date().toISOString(),
+      signed_by: uid,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', id)
+  return { error: error ? error.message : null }
+}

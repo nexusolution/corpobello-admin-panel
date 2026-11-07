@@ -1,0 +1,39 @@
+[data-slot='collapsible']
+  [data-slot='sidebar-menu-item']
+  [data-slot='sidebar-menu-button']:hover {
+  background-color: transparent !important;
+}
+
+[data-slot='badge'] {
+  font-size: x-small;
+}
+
+.mini-menu [data-slot='sidebar-menu-button'] {
+  justify-content: center;
+}
+.mini-menu .shadcn_menu_item {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 45px;
+  height: 45px;
+  border-radius: 10px;
+  margin-inline: auto;
+}
+.mini-menu [data-slot='sidebar-menu-button'],
+.mini-menu .shadcn_menu_item {
+  transition: none !important;
+}
+
+.mini-menu .side_sub {
+  justify-content: center;
+  width: 45px;
+  height: 45px;
+  border-radius: 10px;
+  margin-inline: auto;
+  transition: none !important;
+}
+.mini-menu .side_sub > div {
+  width: auto;
+  justify-content: center;
+}

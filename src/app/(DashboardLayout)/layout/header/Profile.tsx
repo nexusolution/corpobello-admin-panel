@@ -1,0 +1,79 @@
+'use client'
+
+import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import { Icon } from '@iconify/react'
+import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu'
+import { getSupabase, isSupabaseConfigured } from '@/lib/supabase/client'
+import { useCurrentUser } from '@/lib/auth/useCurrentUser'
+import { UserAvatar } from '@/components/ui/user-avatar'
+import { useTranslation } from '@/lib/i18n/context'
+
+const Profile = () => {
+  const router = useRouter()
+  const { name, avatar, loading } = useCurrentUser()
+  const { t } = useTranslation()
+
+  async function handleLogout() {
+    if (isSupabaseConfigured()) {
+      await getSupabase().auth.signOut()
+    }
+    router.push('/auth/login')
+  }
+
+  return (
+    <div className='relative group/menu ps-15 shrink-0'>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <span className='hover:text-primary hover:bg-lightprimary rounded-full flex justify-center items-center cursor-pointer group-hover/menu:bg-lightprimary group-hover/menu:text-primary'>
+            {loading ? (
+              <span className='h-[35px] w-[35px] rounded-full bg-muted/70 dark:bg-darkmuted/60 animate-pulse' />
+            ) : (
+              <UserAvatar name={name} src={avatar} size={35} />
+            )}
+          </span>
+        </DropdownMenuTrigger>
+
+        <DropdownMenuContent
+          align='end'
+          className='w-screen sm:w-[200px] pb-4 pt-2 rounded-sm'>
+          <DropdownMenuItem asChild>
+            <Link
+              href='/user-profile'
+              className='px-4 py-2 flex justify-between items-center group/link w-full hover:bg-lightprimary hover:text-primary'>
+              <div className='flex items-center gap-3 w-full'>
+                <Icon
+                  icon='tabler:user'
+                  className='text-lg text-slateGray group-hover/link:text-primary'
+                />
+                <h5 className='mb-0 text-sm text-slateGray group-hover/link:text-primary'>
+                  {t('header.profile')}
+                </h5>
+              </div>
+            </Link>
+          </DropdownMenuItem>
+
+          <DropdownMenuSeparator className='my-2' />
+
+          <div className='px-4'>
+            <Button
+              variant='outline'
+              className='w-full rounded-md'
+              onClick={handleLogout}>
+              {t('header.logout')}
+            </Button>
+          </div>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  )
+}
+
+export default Profile
