@@ -13,7 +13,7 @@ import {
 } from '@/components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Calendar as DatePickerCalendar } from '@/components/ui/calendar'
-import { fetchTreatmentPrices } from '@/lib/data/treatment-prices'
+import { fetchTreatmentCatalog } from '@/lib/data/treatment-catalog'
 import { fetchAppUsers } from '@/app/(DashboardLayout)/usuarios/data'
 import {
   createEvolucion,
@@ -152,18 +152,86 @@ function isoToDateInput(iso: string): string {
   const day = String(d.getDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
 }
-function dateInputToIso(dateStr: string): string | undefined {
+// HH:MM (local) of an ISO instant — the time part of the attention (Andrés #3).
+function isoToTimeInput(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const h = String(d.getHours()).padStart(2, '0')
+  const min = String(d.getMinutes()).padStart(2, '0')
+  return `${h}:${min}`
+}
+// Combine the date + time inputs into an ISO instant. The clinical date/time is
+// what the profesional sets (auto-filled from the turno or "now"); created_at on
+// the row keeps the independent record-creation timestamp (Andrés #3).
+function dateTimeToIso(dateStr: string, timeStr: string): string | undefined {
   if (!dateStr) return undefined
-  return new Date(`${dateStr}T00:00:00`).toISOString()
+  const [h, m] = (timeStr || '00:00').split(':')
+  const d = new Date(`${dateStr}T00:00:00`)
+  d.setHours(Number(h) || 0, Number(m) || 0, 0, 0)
+  return d.toISOString()
 }
 function todayInput(): string {
   return isoToDateInput(new Date().toISOString())
+}
+function nowTimeInput(): string {
+  return isoToTimeInput(new Date().toISOString())
+}
+// No dashes (client rule): slug hyphens become spaces, for a stored treatment
+// that is no longer in the active catalog so it still shows on edit.
+function prettySlug(slug: string): string {
+  const spaced = slug.replace(/-/g, ' ').trim()
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1)
+}
+
+// Convert an iPhone HEIC/HEIF photo to JPEG so it renders everywhere (Andrés #4).
+// Other formats pass through untouched. heic2any is loaded on demand (client only)
+// and failure falls back to the original file (never blocks the upload).
+async function toUploadable(file: File): Promise<File> {
+  const isHeic = /heic|heif/i.test(file.type) || /\.(heic|heif)$/i.test(file.name)
+  if (!isHeic) return file
+  try {
+    const heic2any = (await import('heic2any')).default as (opts: {
+      blob: Blob
+      toType?: string
+      quality?: number
+    }) => Promise<Blob | Blob[]>
+    const converted = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.9 })
+    const blob = Array.isArray(converted) ? converted[0]! : converted
+    const name = file.name.replace(/\.(heic|heif)$/i, '.jpg')
+    return new File([blob], name, { type: 'image/jpeg' })
+  } catch {
+    return file
+  }
 }
 // Base date (the session date, or today) plus N months → date input value.
 function addMonthsToInput(baseDate: string, n: number): string {
   const base = baseDate ? new Date(`${baseDate}T00:00:00`) : new Date()
   base.setMonth(base.getMonth() + n)
   return isoToDateInput(base.toISOString())
+}
+
+// Thumbnail for a staged (not yet uploaded) file. Owns its object URL and
+// revokes it on unmount / file change, so previews don't leak blob URLs while
+// the form stays open (previously URL.createObjectURL ran on every render).
+function StagedThumb({ file, onRemove }: { file: File; onRemove: () => void }) {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    const objectUrl = URL.createObjectURL(file)
+    setUrl(objectUrl)
+    return () => URL.revokeObjectURL(objectUrl)
+  }, [file])
+  return (
+    <div className='relative h-20 w-20 rounded-md overflow-hidden border border-border dark:border-darkborder'>
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src={url} alt='' className='h-full w-full object-cover' />
+      <button
+        type='button'
+        onClick={onRemove}
+        className='absolute top-0.5 right-0.5 h-5 w-5 flex items-center justify-center rounded-full bg-black/60 text-white'>
+        <Icon icon='tabler:x' height={12} width={12} />
+      </button>
+    </div>
+  )
 }
 
 // Create a draft evolution or edit an existing one, then optionally sign+close.
@@ -202,11 +270,15 @@ export function EvolucionForm({
   const [treatmentSlug, setTreatmentSlug] = useState('')
   const [professionalId, setProfessionalId] = useState('')
   const [sessionDate, setSessionDate] = useState('')
+  const [sessionTime, setSessionTime] = useState('')
   const [notes, setNotes] = useState('')
   const [nextFollowup, setNextFollowup] = useState('')
   const [saving, setSaving] = useState(false)
   const [existingPhotos, setExistingPhotos] = useState<EvolucionPhoto[]>([])
   const [newFiles, setNewFiles] = useState<File[]>([])
+  // Existing photos the user removed in THIS editing session. The actual delete
+  // is deferred to save, so closing the dialog without saving deletes nothing.
+  const [removedPhotos, setRemovedPhotos] = useState<EvolucionPhoto[]>([])
   // The agenda turno this evolution closes (links agenda ↔ ficha). Kept in
   // state so a new-from-turno evolution carries it into createEvolucion.
   const [calendarEventId, setCalendarEventId] = useState<string | null>(null)
@@ -214,26 +286,36 @@ export function EvolucionForm({
   // Lookups + field init whenever the dialog opens for a (new/edit) record.
   useEffect(() => {
     if (!open) return
-    void fetchTreatmentPrices().then(({ data }) =>
-      setTreatments(data.map((p) => ({ value: p.slug, label: p.displayName }))),
-    )
+    // Treatment options come from the autogestión catalog (active, in order). The
+    // evolution's stored slug is injected even if it's inactive / not in the catalog,
+    // so editing a draft always re-shows its saved treatment (Andrés #2).
+    const storedSlug = evolucion?.treatmentSlug ?? prefill?.treatmentSlug ?? ''
+    void fetchTreatmentCatalog().then(({ data }) => {
+      const opts = data
+        .filter((c) => c.active)
+        .map((c) => ({ value: c.slug, label: c.label }))
+      if (storedSlug && !opts.some((o) => o.value === storedSlug)) {
+        const label = data.find((c) => c.slug === storedSlug)?.label ?? prettySlug(storedSlug)
+        opts.unshift({ value: storedSlug, label })
+      }
+      setTreatments(opts)
+    })
     void fetchAppUsers().then(({ data }) =>
       setProfessionals(
         data.filter((u) => u.status === 'active').map((u) => ({ value: u.id, label: u.fullName })),
       ),
     )
-    setTreatmentSlug(evolucion?.treatmentSlug ?? prefill?.treatmentSlug ?? '')
-    setSessionDate(
-      evolucion
-        ? isoToDateInput(evolucion.sessionDate)
-        : prefill?.sessionDate
-          ? isoToDateInput(prefill.sessionDate)
-          : todayInput(),
-    )
+    setTreatmentSlug(storedSlug)
+    // Clinical date AND time (Andrés #3): from the record, else the linked turno's
+    // start, else now — never a bare date that saves at 00:00.
+    const sourceIso = evolucion?.sessionDate ?? prefill?.sessionDate ?? null
+    setSessionDate(sourceIso ? isoToDateInput(sourceIso) : todayInput())
+    setSessionTime(sourceIso ? isoToTimeInput(sourceIso) : nowTimeInput())
     setNotes(evolucion?.notes ?? prefill?.notes ?? '')
     setNextFollowup(evolucion?.nextFollowup ?? prefill?.nextFollowup ?? '')
     setExistingPhotos(evolucion?.photos ?? [])
     setNewFiles([])
+    setRemovedPhotos([])
     setCalendarEventId(evolucion?.calendarEventId ?? prefill?.calendarEventId ?? null)
     // A profesional can only file their own record (RLS) — lock it to them.
     if (isProfesional) {
@@ -249,7 +331,7 @@ export function EvolucionForm({
       treatmentSlug: treatmentSlug || null,
       professionalId: professionalId || null,
       calendarEventId: calendarEventId || null,
-      sessionDate: dateInputToIso(sessionDate),
+      sessionDate: dateTimeToIso(sessionDate, sessionTime),
       notes: notes.trim() || null,
       nextFollowup: nextFollowup || null,
     }
@@ -274,23 +356,54 @@ export function EvolucionForm({
   }
 
   // Upload any newly staged photos against the (now persisted) evolution.
-  async function uploadStagedPhotos(id: string) {
+  // Returns the names of the ones that failed, so the caller can warn the user
+  // (non-blocking) instead of silently reporting success.
+  async function uploadStagedPhotos(id: string): Promise<string[]> {
+    const failed: string[] = []
     for (const file of newFiles) {
-      await uploadEvolucionPhoto(id, file)
+      const { error } = await uploadEvolucionPhoto(id, file)
+      if (error) failed.push(file.name)
+    }
+    return failed
+  }
+
+  // Commit the deferred removals of existing photos (best-effort). Called on save
+  // only — cancelling the dialog leaves the removed photos untouched on the server.
+  async function commitRemovedPhotos() {
+    for (const photo of removedPhotos) {
+      await deleteEvolucionMedia(photo.id, photo.storagePath)
     }
   }
 
-  async function removeExistingPhoto(photo: EvolucionPhoto) {
+  // Non-blocking warning when some staged photos failed to upload.
+  async function warnPhotoUploads(failed: string[]) {
+    await Swal.fire({
+      ...SWAL_OVER_DIALOG,
+      icon: 'warning',
+      title: t('ficha.form.photoWarnTitle'),
+      text: t('ficha.form.photoWarnText', { files: failed.join(', ') }),
+      confirmButtonColor: '#5d87ff',
+    })
+  }
+
+  // Stage an existing photo for removal. The real delete happens on save
+  // (commitRemovedPhotos), so closing without saving does not delete it.
+  function removeExistingPhoto(photo: EvolucionPhoto) {
     setExistingPhotos((prev) => prev.filter((p) => p.id !== photo.id))
-    await deleteEvolucionMedia(photo.id, photo.storagePath)
+    setRemovedPhotos((prev) => [...prev, photo])
   }
 
   async function handleSaveDraft() {
     setSaving(true)
     const id = await persist()
-    if (id) await uploadStagedPhotos(id)
+    let failed: string[] = []
+    if (id) {
+      failed = await uploadStagedPhotos(id)
+      await commitRemovedPhotos()
+    }
     setSaving(false)
     if (id) {
+      if (failed.length) await warnPhotoUploads(failed)
       onSaved()
       onClose()
     }
@@ -322,8 +435,10 @@ export function EvolucionForm({
     if (!confirm.isConfirmed) return
     setSaving(true)
     const id = await persist()
+    let failedPhotos: string[] = []
     if (id) {
-      await uploadStagedPhotos(id)
+      failedPhotos = await uploadStagedPhotos(id)
+      await commitRemovedPhotos()
       const { error } = await closeEvolucion(id)
       if (error) {
         setSaving(false)
@@ -346,6 +461,7 @@ export function EvolucionForm({
     }
     setSaving(false)
     if (id) {
+      if (failedPhotos.length) await warnPhotoUploads(failedPhotos)
       onSaved()
       onClose()
     }
@@ -389,12 +505,23 @@ export function EvolucionForm({
 
           <div>
             <FieldLabel icon='solar:calendar-mark-line-duotone'>{t('ficha.form.date')}</FieldLabel>
-            <DateField
-              value={sessionDate}
-              onChange={setSessionDate}
-              locale={locale}
-              placeholder={t('turno.chooseDate')}
-            />
+            <div className='flex items-center gap-2'>
+              <div className='flex-1'>
+                <DateField
+                  value={sessionDate}
+                  onChange={setSessionDate}
+                  locale={locale}
+                  placeholder={t('turno.chooseDate')}
+                />
+              </div>
+              <input
+                type='time'
+                value={sessionTime}
+                onChange={(e) => setSessionTime(e.target.value)}
+                aria-label={t('ficha.form.time')}
+                className={`${FIELD_CLS} w-28 cursor-pointer`}
+              />
+            </div>
           </div>
 
           <div>
@@ -426,35 +553,27 @@ export function EvolucionForm({
                 </div>
               ))}
               {newFiles.map((f, i) => (
-                <div
+                <StagedThumb
                   key={i}
-                  className='relative h-20 w-20 rounded-md overflow-hidden border border-border dark:border-darkborder'>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={URL.createObjectURL(f)}
-                    alt=''
-                    className='h-full w-full object-cover'
-                  />
-                  <button
-                    type='button'
-                    onClick={() => setNewFiles((prev) => prev.filter((_, j) => j !== i))}
-                    className='absolute top-0.5 right-0.5 h-5 w-5 flex items-center justify-center rounded-full bg-black/60 text-white'>
-                    <Icon icon='tabler:x' height={12} width={12} />
-                  </button>
-                </div>
+                  file={f}
+                  onRemove={() => setNewFiles((prev) => prev.filter((_, j) => j !== i))}
+                />
               ))}
               <label className='h-20 w-20 flex flex-col items-center justify-center gap-1 rounded-md border border-dashed border-border dark:border-darkborder cursor-pointer text-link dark:text-darklink hover:border-primary hover:text-primary transition-colors'>
                 <Icon icon='tabler:camera-plus' height={18} width={18} />
                 <span className='text-[10px] text-center leading-tight'>{t('ficha.form.addPhoto')}</span>
                 <input
                   type='file'
-                  accept='image/*'
+                  accept='image/*,.heic,.heif'
                   multiple
                   className='hidden'
-                  onChange={(e) => {
+                  onChange={async (e) => {
                     const files = Array.from(e.target.files ?? [])
-                    setNewFiles((prev) => [...prev, ...files])
                     e.target.value = ''
+                    // Convert HEIC/HEIF up front so the preview AND the upload are
+                    // JPEG and render everywhere (Andrés #4).
+                    const usable = await Promise.all(files.map(toUploadable))
+                    setNewFiles((prev) => [...prev, ...usable])
                   }}
                 />
               </label>

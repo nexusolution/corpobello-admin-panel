@@ -738,10 +738,14 @@ function FichaTab({
   patientId,
   t,
   locale,
+  focusEvolucionId,
 }: {
   patientId: string
   t: TFn
   locale: string
+  // When set (from an "Abrir ficha" deep-link), scroll to + highlight that
+  // evolution once the list has loaded (Andrés #16).
+  focusEvolucionId?: string | null
 }) {
   const [rows, setRows] = useState<Evolucion[]>([])
   const [loading, setLoading] = useState(true)
@@ -753,6 +757,20 @@ function FichaTab({
   >(undefined)
   const [compareOpen, setCompareOpen] = useState(false)
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null)
+  const [highlightId, setHighlightId] = useState<string | null>(null)
+
+  // After the list loads, bring the deep-linked evolution into view + highlight it
+  // briefly (Andrés #16). Runs once per focus id.
+  useEffect(() => {
+    if (loading || !focusEvolucionId) return
+    if (!rows.some((r) => r.id === focusEvolucionId)) return
+    const el = document.getElementById(`ev-${focusEvolucionId}`)
+    if (!el) return
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    setHighlightId(focusEvolucionId)
+    const timer = setTimeout(() => setHighlightId(null), 2600)
+    return () => clearTimeout(timer)
+  }, [loading, focusEvolucionId, rows])
 
   const reload = useCallback(() => {
     setLoading(true)
@@ -859,7 +877,14 @@ function FichaTab({
         rows.map((ev) => {
           const closed = ev.status === 'cerrada'
           return (
-            <div key={ev.id} className='rounded-md border border-border dark:border-darkborder p-4'>
+            <div
+              key={ev.id}
+              id={`ev-${ev.id}`}
+              className={`rounded-md border p-4 transition-shadow ${
+                highlightId === ev.id
+                  ? 'border-primary ring-2 ring-primary/40'
+                  : 'border-border dark:border-darkborder'
+              }`}>
               <div className='flex items-center justify-between gap-2 mb-1'>
                 <p className='text-sm font-medium text-dark dark:text-white truncate'>
                   {ev.treatmentSlug ? prettySlug(ev.treatmentSlug) : t('ficha.session')}
@@ -1576,7 +1601,30 @@ export function PatientDetail({ id }: { id: string }) {
   const [detail, setDetail] = useState<PatientDetailData | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [tab, setTab] = useState<TabKey>('contact')
+  const [tab, setTabState] = useState<TabKey>('contact')
+  // The evolution a deep-link ("Abrir ficha") wants to land on (Andrés #16).
+  const [focusEvolucionId, setFocusEvolucionId] = useState<string | null>(null)
+
+  // Open the tab (and optionally the evolution) named in the URL, so "Abrir ficha"
+  // lands on Ficha clínica instead of Contacto (Andrés #16).
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const p = new URLSearchParams(window.location.search)
+    const tabParam = p.get('tab')
+    if (tabParam && TABS.some((tb) => tb.key === tabParam)) setTabState(tabParam as TabKey)
+    const ev = p.get('ev')
+    if (ev) setFocusEvolucionId(ev)
+  }, [])
+
+  // Change tab AND reflect it in the URL, so a page refresh keeps the current tab
+  // instead of snapping back to Contacto (Andrés #16).
+  const setTab = useCallback((key: TabKey) => {
+    setTabState(key)
+    if (typeof window === 'undefined') return
+    const url = new URL(window.location.href)
+    url.searchParams.set('tab', key)
+    window.history.replaceState(null, '', url.toString())
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -1633,6 +1681,9 @@ export function PatientDetail({ id }: { id: string }) {
       const d = p.get('date') ?? ''
       const v = p.get('view') ?? 'month'
       return { href: `/agenda?date=${encodeURIComponent(d)}&view=${encodeURIComponent(v)}`, label: t('patientDetail.backToAgenda') }
+    }
+    if (p.get('from') === 'fichas') {
+      return { href: '/fichas', label: t('fichas.title') }
     }
     return { href: '/pacientes', label: t('patientDetail.breadcrumb') }
   })()
@@ -1700,7 +1751,7 @@ export function PatientDetail({ id }: { id: string }) {
           {tab === 'conversation' && <ConversationTab detail={detail} t={t} locale={locale} />}
           {tab === 'quotes' && <QuotesTab detail={detail} t={t} locale={locale} />}
           {tab === 'reservations' && <ReservationsTab detail={detail} t={t} locale={locale} />}
-          {tab === 'ficha' && <FichaTab patientId={c.id} t={t} locale={locale} />}
+          {tab === 'ficha' && <FichaTab patientId={c.id} t={t} locale={locale} focusEvolucionId={focusEvolucionId} />}
           {tab === 'packs' && <PacksTab patientId={c.id} t={t} locale={locale} />}
           {tab === 'consents' && <ConsentsTab patientId={c.id} t={t} locale={locale} />}
           {tab === 'notes' && (

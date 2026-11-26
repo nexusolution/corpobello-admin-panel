@@ -31,6 +31,38 @@ function formatDate(iso: string | null): string {
   })
 }
 
+// Date-only (YYYY-MM-DD, next_followup) → readable, no time.
+function formatDay(dateStr: string | null): string {
+  if (!dateStr) return ''
+  const d = new Date(`${dateStr}T00:00:00`)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleDateString('es-AR', { day: '2-digit', month: 'long', year: 'numeric' })
+}
+
+function formatMoney(v: number | null | undefined): string {
+  if (v == null) return ''
+  try {
+    return new Intl.NumberFormat('es-AR', {
+      style: 'currency',
+      currency: 'ARS',
+      maximumFractionDigits: 0,
+    }).format(v)
+  } catch {
+    return `$${v}`
+  }
+}
+
+function prettySucursal(s: string | null): string {
+  if (!s) return ''
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
+
+function toNum(v: number | string | null | undefined): number | null {
+  if (v == null) return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
 // Build + store the comprobante PDF. Best-effort; returns the storage path.
 export async function generateComprobante(
   evolucionId: string,
@@ -41,8 +73,9 @@ export async function generateComprobante(
   const { data, error } = await supabase
     .from('evoluciones')
     .select(
-      'id, session_date, treatment_slug, notes, signed_at, ' +
-        'patient:patient_id (full_name), professional:professional_id (display_name)',
+      'id, session_date, treatment_slug, notes, signed_at, next_followup, ' +
+        'patient:patient_id (full_name), professional:professional_id (display_name), ' +
+        'turno:calendar_event_id (sucursal, total_amount, deposit_amount, deposit_status)',
     )
     .eq('id', evolucionId)
     .maybeSingle()
@@ -55,6 +88,21 @@ export async function generateComprobante(
   const professionalName =
     embedded<{ display_name: string | null }>(row.professional)?.display_name?.trim() ||
     'Sin asignar'
+
+  // Económico + sucursal se toman del turno vinculado (agenda ↔ ficha), cuando existe.
+  const turno = embedded<{
+    sucursal: string | null
+    total_amount: number | string | null
+    deposit_amount: number | string | null
+    deposit_status: string | null
+  }>(row.turno)
+  const sucursal = prettySucursal(turno?.sucursal ?? null)
+  const importe = toNum(turno?.total_amount)
+  // El depósito solo cuenta como aplicado al saldo si está acreditado (verificado).
+  const depositApplied =
+    turno?.deposit_status === 'verificado' ? toNum(turno?.deposit_amount) : null
+  const saldo =
+    importe != null && depositApplied != null ? Math.max(0, importe - depositApplied) : null
 
   const { jsPDF } = await import('jspdf')
   const doc = new jsPDF({ unit: 'pt', format: 'a4' })
@@ -86,10 +134,24 @@ export async function generateComprobante(
     y += 40
   }
 
+  // Only render a field when it has a value, so the comprobante stays clean when a
+  // turno has no economic data loaded.
+  const optionalField = (label: string, value: string) => {
+    if (!value) return
+    field(label, value)
+  }
+
   field('Paciente', patientName)
   field('Profesional', professionalName)
+  optionalField('Sucursal', sucursal)
   field('Tratamiento', prettySlug(row.treatment_slug))
   field('Fecha de la sesión', formatDate(row.session_date))
+
+  // Datos económicos del cierre (importe, depósito aplicado, saldo), cuando existen.
+  optionalField('Importe', formatMoney(importe))
+  optionalField('Depósito aplicado', formatMoney(depositApplied))
+  optionalField('Saldo', formatMoney(saldo))
+  optionalField('Próximo seguimiento', formatDay(row.next_followup))
 
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(10)
@@ -104,6 +166,7 @@ export async function generateComprobante(
   doc.text(lines, marginX, y)
   y += lines.length * 15 + 40
 
+  // Firma del profesional (atribución electrónica del cierre).
   doc.setDrawColor(200, 200, 200)
   doc.line(marginX, y, marginX + 220, y)
   y += 14
@@ -112,6 +175,16 @@ export async function generateComprobante(
   doc.text(`Firma del profesional · ${professionalName}`, marginX, y)
   y += 16
   doc.text(`Sesión cerrada el ${formatDate(row.signed_at)}`, marginX, y)
+  y += 36
+
+  // Firma del paciente: espacio para la firma. La captura electrónica desde el
+  // celular del paciente (página pública) se incorpora en el circuito de cierre
+  // de la Etapa 3; hasta entonces el comprobante deja el campo listo para firmar.
+  doc.setDrawColor(200, 200, 200)
+  doc.line(marginX, y, marginX + 220, y)
+  y += 14
+  doc.setTextColor(120, 130, 150)
+  doc.text('Firma del paciente', marginX, y)
 
   const blob = doc.output('blob')
   const path = `evoluciones/${evolucionId}/comprobante.pdf`

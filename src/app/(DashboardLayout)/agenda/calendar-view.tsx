@@ -118,6 +118,7 @@ import { getTreatmentColorBySlug, getTreatmentColor } from '@/lib/treatment-colo
 import { fetchAppUsers } from '@/app/(DashboardLayout)/usuarios/data'
 import { fetchAgendaBlocks, type AgendaBlock } from '@/lib/data/agenda-blocks'
 import { EvolucionForm } from '@/app/(DashboardLayout)/pacientes/[id]/evolucion-form'
+import { fetchEvolucionByCalendarEvent, type Evolucion } from '@/lib/data/evoluciones'
 import { useCurrentUser } from '@/lib/auth/useCurrentUser'
 import { useTranslation } from '@/lib/i18n/context'
 import type { TranslationKey } from '@/lib/i18n/dictionaries'
@@ -866,6 +867,7 @@ function EventDialog({
   onSaved,
   onReschedule,
   onCloseSession,
+  onOpenEvolucion,
   t,
 }: {
   draft: Draft
@@ -932,6 +934,9 @@ function EventDialog({
     calendarEventId: string
     sessionDate: string
   }) => void
+  // Open the evolution already linked to this turno instead of starting a new one
+  // (Andrés #10): avoids duplicating an attended session's ficha.
+  onOpenEvolucion: (ev: Evolucion) => void
   t: TFn
 }) {
   const [patientId, setPatientId] = useState(draft.patientId)
@@ -954,6 +959,24 @@ function EventDialog({
   const [startTime, setStartTime] = useState(draft.allDay ? '09:00' : draft.startTime)
   const [endTime, setEndTime] = useState(draft.allDay ? '09:30' : draft.endTime)
   const [observaciones, setObservaciones] = useState(draft.observaciones)
+  // The evolution already linked to this turno, if any (Andrés #10). Loaded when the
+  // dialog opens for an existing turno, so "Cerrar sesión" switches to opening the
+  // existing ficha instead of silently creating a duplicate.
+  const [linkedEvolucion, setLinkedEvolucion] = useState<Evolucion | null>(null)
+  useEffect(() => {
+    const eventId = draft.id
+    if (!eventId || !draft.patientId) {
+      setLinkedEvolucion(null)
+      return
+    }
+    let active = true
+    void fetchEvolucionByCalendarEvent(eventId).then((ev) => {
+      if (active) setLinkedEvolucion(ev)
+    })
+    return () => {
+      active = false
+    }
+  }, [draft.id, draft.patientId])
   // Depósito/seña on the turno (Etapa 2 signed scope): importe + fecha + recibido.
   // Preserved on reprogramación / cambio de sucursal (persistMove copies them).
   const [depositAmount, setDepositAmount] = useState(draft.depositAmount)
@@ -2794,7 +2817,17 @@ function EventDialog({
                 <Icon icon='tabler:trash' height={18} width={18} />
               </button>
             )}
-            {isEdit && patientId && (
+            {isEdit && patientId && linkedEvolucion && (
+              <button
+                type='button'
+                onClick={() => onOpenEvolucion(linkedEvolucion)}
+                title={t('turno.openEvolucion')}
+                aria-label={t('turno.openEvolucion')}
+                className='inline-flex items-center justify-center h-9 w-9 rounded-md text-primary hover:bg-lightprimary transition-colors'>
+                <Icon icon='solar:clipboard-check-line-duotone' height={18} width={18} />
+              </button>
+            )}
+            {isEdit && patientId && !linkedEvolucion && (
               <button
                 type='button'
                 onClick={() =>
@@ -2958,6 +2991,10 @@ export function CalendarView() {
     calendarEventId: string
     sessionDate: string
   } | null>(null)
+  // An existing (draft) evolution opened from a turno that already has one (Andrés
+  // #10). Closed ones navigate to the ficha instead (read-only), set below.
+  const [evolucionEdit, setEvolucionEdit] = useState<Evolucion | null>(null)
+  const evolucionRouter = useRouter()
   const [treatments, setTreatments] = useState<Option[]>([])
   const [professionals, setProfessionals] = useState<Option[]>([])
   const [myUserId, setMyUserId] = useState<string | null>(null)
@@ -5481,6 +5518,20 @@ export function CalendarView() {
             setDraft(null)
             setEvolucionPrefill(pf)
           }}
+          onOpenEvolucion={(ev) => {
+            setDraft(null)
+            // A draft reopens in the form to continue it; a closed one is read-only,
+            // so we land on its ficha (Andrés #10 + #16 deep-link).
+            if (ev.status === 'cerrada') {
+              const d = date
+              const ds = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+              evolucionRouter.push(
+                `/pacientes/${ev.patientId}?tab=ficha&ev=${ev.id}&from=agenda&date=${encodeURIComponent(ds)}&view=${encodeURIComponent(String(view))}`,
+              )
+            } else {
+              setEvolucionEdit(ev)
+            }
+          }}
           t={t}
         />
       )}
@@ -5590,6 +5641,16 @@ export function CalendarView() {
             calendarEventId: evolucionPrefill.calendarEventId,
             sessionDate: evolucionPrefill.sessionDate,
           }}
+        />
+      )}
+
+      {evolucionEdit && (
+        <EvolucionForm
+          open
+          onClose={() => setEvolucionEdit(null)}
+          onSaved={() => reload()}
+          patientId={evolucionEdit.patientId}
+          evolucion={evolucionEdit}
         />
       )}
       <CursorTooltip ref={monthTipRef} />

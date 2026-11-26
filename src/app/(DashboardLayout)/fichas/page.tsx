@@ -108,7 +108,7 @@ function Row({ ev, t, locale }: { ev: Evolucion; t: TFn; locale: string }) {
           {closed ? t('ficha.status.closed') : t('ficha.status.draft')}
         </span>
         <Link
-          href={`/pacientes/${ev.patientId}`}
+          href={`/pacientes/${ev.patientId}?tab=ficha&ev=${ev.id}&from=fichas`}
           className='text-xs font-medium text-primary hover:underline whitespace-nowrap'>
           {t('fichas.open')}
         </Link>

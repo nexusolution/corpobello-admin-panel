@@ -6,6 +6,7 @@
 // signature) plus its session photos; the signed PDF lives in comprobante-pdf.ts.
 
 import { getSupabase, isSupabaseConfigured } from '@/lib/supabase/client'
+import { STATUS_COLORS } from '@/lib/data/calendar-events'
 
 // Session photos live in the same private bucket as bot patient photos (0026),
 // under an evoluciones/<id>/ prefix, shown via short-lived signed URLs.
@@ -248,12 +249,16 @@ export async function deleteEvolucionMedia(
 }
 
 /** Sign + close a session: status 'cerrada' + signature by the current user.
- *  The caller then generates the signed PDF comprobante (comprobante-pdf.ts). */
+ *  The caller then generates the signed PDF comprobante (comprobante-pdf.ts).
+ *  If the session is linked to an agenda turno, closing it also marks that turno
+ *  "atendido" (Andrés #9), so the agenda, los reportes y el panel reflejan la
+ *  atención sin una acción manual aparte. A turno ya cancelado/ausente no se
+ *  resucita; el update de la agenda es best-effort y nunca bloquea el cierre. */
 export async function closeEvolucion(id: string): Promise<{ error: string | null }> {
   if (!isSupabaseConfigured()) return { error: null }
   const { data: userData } = await getSupabase().auth.getUser()
   const uid = userData.user?.id ?? null
-  const { error } = await getSupabase()
+  const { data: closed, error } = await getSupabase()
     .from('evoluciones')
     .update({
       status: 'cerrada',
@@ -262,5 +267,46 @@ export async function closeEvolucion(id: string): Promise<{ error: string | null
       updated_at: new Date().toISOString(),
     })
     .eq('id', id)
-  return { error: error ? error.message : null }
+    .select('calendar_event_id')
+    .maybeSingle()
+  if (error) return { error: error.message }
+
+  const calendarEventId =
+    (closed as { calendar_event_id: string | null } | null)?.calendar_event_id ?? null
+  if (calendarEventId) {
+    try {
+      await getSupabase()
+        .from('calendar_events')
+        .update({
+          status: 'atendido',
+          color: STATUS_COLORS.atendido,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', calendarEventId)
+        // No revivir un turno cancelado o marcado como ausente al cerrar la ficha.
+        .not('status', 'in', '(cancelado,ausente)')
+    } catch {
+      // Non-fatal: the session is closed; the turno status can be set in the agenda.
+    }
+  }
+  return { error: null }
+}
+
+/** The evolution linked to an agenda turno (its calendar_event_id), if any — most
+ *  recent first. Lets the agenda reuse an existing ficha instead of silently
+ *  creating a duplicate for a turno already attended (Andrés #10). */
+export async function fetchEvolucionByCalendarEvent(
+  calendarEventId: string,
+): Promise<Evolucion | null> {
+  if (!isSupabaseConfigured()) return null
+  const { data, error } = await getSupabase()
+    .from('evoluciones')
+    .select(SELECT)
+    .eq('calendar_event_id', calendarEventId)
+    .order('created_at', { ascending: false })
+    .limit(1)
+  if (error || !data || (data as any[]).length === 0) return null
+  const rows = (data as any[]).map(mapRow)
+  await attachEvolucionPhotos(rows)
+  return rows[0] ?? null
 }
