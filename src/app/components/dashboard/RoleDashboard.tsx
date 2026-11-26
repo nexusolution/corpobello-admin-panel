@@ -6,6 +6,7 @@ import { WelcomeBanner } from './WelcomeBanner'
 import QuickAccess from './QuickAccess'
 import AgendaDay from './AgendaDay'
 import TasksAttention from './TasksAttention'
+import FollowupsWidget from './FollowupsWidget'
 import { OperadorDashboard } from './OperadorDashboard'
 import { ProfesionalDashboard } from './ProfesionalDashboard'
 import { useCurrentUser } from '@/lib/auth/useCurrentUser'
@@ -79,6 +80,9 @@ export function RoleDashboard() {
       </div>
       <div className='col-span-12 lg:col-span-6'>
         <TasksAttention />
+      </div>
+      <div className='col-span-12 lg:col-span-6'>
+        <FollowupsWidget />
       </div>
     </div>
   )

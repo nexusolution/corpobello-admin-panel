@@ -22,7 +22,19 @@ import {
 } from '@/lib/data/turno-statuses'
 import { fetchAppUsers } from '@/app/(DashboardLayout)/usuarios/data'
 import { fetchSucursalHours } from '@/lib/data/sucursal-hours'
+import { fetchFollowupCounts } from '@/lib/data/evoluciones'
 import { getTreatmentColorBySlug } from '@/lib/treatment-colors'
+
+type ProTask = {
+  icon: string
+  color: string
+  label: string
+  sub: string
+  count: string
+  action: string
+  stage?: boolean
+  href?: string
+}
 
 type TFn = (key: TranslationKey, params?: Record<string, string>) => string
 
@@ -75,6 +87,7 @@ export function ProfesionalDashboard() {
   const [sucursal, setSucursal] = useState<string | null>(null)
   const [todayHours, setTodayHours] = useState<string | null>(null)
   const [statusConfigs, setStatusConfigs] = useState<TurnoStatusConfig[]>([])
+  const [followupOpen, setFollowupOpen] = useState(0)
   const [loading, setLoading] = useState(true)
   const { colorFor, labelFor } = makeStatusResolvers(statusConfigs, t as (k: string) => string)
 
@@ -83,14 +96,16 @@ export function ProfesionalDashboard() {
   useEffect(() => {
     let active = true
     async function load() {
-      const [{ data: events }, { data: users }, myId, cfg] = await Promise.all([
+      const [{ data: events }, { data: users }, myId, cfg, fc] = await Promise.all([
         fetchCalendarEvents(),
         fetchAppUsers(),
         getCurrentUserId(),
         fetchTurnoStatusConfig(),
+        fetchFollowupCounts(),
       ])
       if (!active) return
       setStatusConfigs(cfg.data)
+      setFollowupOpen(fc.open)
       const mySuc = users.find((u) => u.id === myId)?.sucursal ?? null
       setSucursal(mySuc)
 
@@ -155,10 +170,10 @@ export function ProfesionalDashboard() {
 
   // Section-3 clinical task queue (Fichas/Consentimientos/Evoluciones arrive in
   // Etapa 3; actions open an "in development" note for now).
-  const tasks = [
+  const tasks: ProTask[] = [
     { icon: 'solar:clipboard-list-line-duotone', color: '#fa896b', label: t('proDash.task.fichas'), sub: t('proDash.task.fichasSub'), count: String(c.atendido), action: t('proDash.action.open') },
     { icon: 'solar:pen-new-square-line-duotone', color: '#ffae1f', label: t('proDash.task.consents'), sub: t('proDash.task.consentsSub'), count: '', action: t('proDash.action.view'), stage: true },
-    { icon: 'solar:users-group-rounded-line-duotone', color: '#7c4dff', label: t('proDash.task.followup'), sub: t('proDash.task.followupSub'), count: '', action: t('proDash.action.view'), stage: true },
+    { icon: 'solar:calendar-search-line-duotone', color: '#7c4dff', label: t('proDash.task.followup'), sub: t('proDash.task.followupSub'), count: followupOpen ? String(followupOpen) : '', action: t('followups.widget.view'), href: '/seguimientos' },
     { icon: 'solar:gallery-line-duotone', color: '#8a94a6', label: t('proDash.task.evolutions'), sub: t('proDash.task.evolutionsSub'), count: '', action: t('proDash.action.stage2'), stage: true },
   ]
 
@@ -247,12 +262,20 @@ export function ProfesionalDashboard() {
                 <div className='text-xs text-link dark:text-darklink truncate'>{tk.sub}</div>
               </div>
               {tk.count && <span className='text-sm font-bold text-dark dark:text-white shrink-0 w-8 text-right'>{tk.count}</span>}
-              <button
-                type='button'
-                onClick={() => underDev(tk.label, t)}
-                className='shrink-0 px-3 py-1.5 rounded-md bg-lightprimary text-primary text-sm font-medium hover:bg-primary hover:text-white transition-colors'>
-                {tk.action}
-              </button>
+              {tk.href ? (
+                <Link
+                  href={tk.href}
+                  className='shrink-0 px-3 py-1.5 rounded-md bg-lightprimary text-primary text-sm font-medium hover:bg-primary hover:text-white transition-colors'>
+                  {tk.action}
+                </Link>
+              ) : (
+                <button
+                  type='button'
+                  onClick={() => underDev(tk.label, t)}
+                  className='shrink-0 px-3 py-1.5 rounded-md bg-lightprimary text-primary text-sm font-medium hover:bg-primary hover:text-white transition-colors'>
+                  {tk.action}
+                </button>
+              )}
             </div>
           ))}
         </div>

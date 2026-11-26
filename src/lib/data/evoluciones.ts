@@ -26,6 +26,7 @@ export type Evolucion = {
   id: string
   patientId: string
   patientName: string | null
+  patientPhone: string | null
   professionalId: string | null
   professionalName: string | null
   calendarEventId: string | null
@@ -36,6 +37,8 @@ export type Evolucion = {
   signedAt: string | null
   pdfPath: string | null
   nextFollowup: string | null // 'YYYY-MM-DD'
+  followupCompletedAt: string | null // ISO; set = seguimiento clínico resuelto
+  followupNote: string | null // resultado del seguimiento
   createdAt: string
   photos?: EvolucionPhoto[]
   pdfUrl?: string | null // signed URL for the comprobante PDF, when generated
@@ -53,8 +56,8 @@ export type EvolucionDraft = {
 
 const SELECT =
   'id, patient_id, professional_id, calendar_event_id, treatment_slug, session_date, ' +
-  'notes, status, signed_at, pdf_path, next_followup, created_at, ' +
-  'patient:patient_id (full_name), professional:professional_id (display_name)'
+  'notes, status, signed_at, pdf_path, next_followup, followup_completed_at, followup_note, created_at, ' +
+  'patient:patient_id (full_name, whatsapp_phone), professional:professional_id (display_name)'
 
 function embedded<T>(rel: T | T[] | null | undefined): T | null {
   return Array.isArray(rel) ? (rel[0] ?? null) : (rel ?? null)
@@ -66,6 +69,8 @@ function mapRow(row: any): Evolucion {
     patientId: row.patient_id,
     patientName:
       embedded<{ full_name: string | null }>(row.patient)?.full_name?.trim() || null,
+    patientPhone:
+      embedded<{ whatsapp_phone: string | null }>(row.patient)?.whatsapp_phone ?? null,
     professionalId: row.professional_id ?? null,
     professionalName:
       embedded<{ display_name: string | null }>(row.professional)?.display_name?.trim() ||
@@ -78,6 +83,8 @@ function mapRow(row: any): Evolucion {
     signedAt: row.signed_at ?? null,
     pdfPath: row.pdf_path ?? null,
     nextFollowup: row.next_followup ?? null,
+    followupCompletedAt: row.followup_completed_at ?? null,
+    followupNote: row.followup_note ?? null,
     createdAt: row.created_at,
   }
 }
@@ -309,4 +316,110 @@ export async function fetchEvolucionByCalendarEvent(
   const rows = (data as any[]).map(mapRow)
   await attachEvolucionPhotos(rows)
   return rows[0] ?? null
+}
+
+// ---- Clinical follow-ups (Etapa 3 #14/#15) --------------------------------
+// A clinical follow-up is an evolución whose profesional set a next_followup
+// date ("volver a ver al paciente el …"). It is DISTINCT from commercial lead
+// recovery (Operación → Recuperación works embudo leads, not attended patients).
+// These helpers power the /seguimientos management view + its Inicio widget.
+// "Abierto" = has a target date and isn't marked done.
+
+export type FollowupBucket = 'vencido' | 'proximo' | 'programado' | 'hecho'
+
+/** Classify a follow-up for the management view: done if completed, else by date. */
+export function followupBucket(
+  ev: Pick<Evolucion, 'nextFollowup' | 'followupCompletedAt'>,
+): FollowupBucket | null {
+  if (ev.followupCompletedAt) return 'hecho'
+  return followupState(ev.nextFollowup)
+}
+
+/** Every evolution that carries a follow-up (open or done), soonest date first.
+ *  Photos are NOT attached — the worklist doesn't need them, so it stays light.
+ *  RLS scopes a profesional to their own rows; admin/operador see all. */
+export async function fetchFollowups(): Promise<Result<Evolucion[]>> {
+  if (!isSupabaseConfigured()) return { data: [], error: null }
+  const { data, error } = await getSupabase()
+    .from('evoluciones')
+    .select(SELECT)
+    .not('next_followup', 'is', null)
+    .order('next_followup', { ascending: true })
+  if (error) return { data: [], error: error.message }
+  return { data: (data as any[]).map(mapRow), error: null }
+}
+
+export type FollowupCounts = {
+  overdue: number
+  soon: number
+  scheduled: number
+  open: number
+}
+
+/** Lightweight counts of OPEN follow-ups, for the Inicio widget. */
+export async function fetchFollowupCounts(): Promise<FollowupCounts> {
+  const empty: FollowupCounts = { overdue: 0, soon: 0, scheduled: 0, open: 0 }
+  if (!isSupabaseConfigured()) return empty
+  const { data, error } = await getSupabase()
+    .from('evoluciones')
+    .select('next_followup, followup_completed_at')
+    .not('next_followup', 'is', null)
+    .is('followup_completed_at', null)
+  if (error || !data) return empty
+  const c: FollowupCounts = { ...empty }
+  for (const row of data as any[]) {
+    const s = followupState(row.next_followup ?? null)
+    if (!s) continue
+    c.open++
+    if (s === 'vencido') c.overdue++
+    else if (s === 'proximo') c.soon++
+    else c.scheduled++
+  }
+  return c
+}
+
+/** Mark a clinical follow-up as done, with an optional outcome note. */
+export async function markFollowupDone(
+  id: string,
+  note?: string | null,
+): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const { data: userData } = await getSupabase().auth.getUser()
+  const uid = userData.user?.id ?? null
+  const body: Record<string, unknown> = {
+    followup_completed_at: new Date().toISOString(),
+    followup_completed_by: uid,
+    updated_at: new Date().toISOString(),
+  }
+  if (note !== undefined) body.followup_note = note
+  const { error } = await getSupabase().from('evoluciones').update(body).eq('id', id)
+  return { error: error ? error.message : null }
+}
+
+/** Reschedule a follow-up to a new date; reopens it if it had been marked done. */
+export async function reprogramFollowup(
+  id: string,
+  date: string,
+): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const { error } = await getSupabase()
+    .from('evoluciones')
+    .update({
+      next_followup: date,
+      followup_completed_at: null,
+      followup_completed_by: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', id)
+  return { error: error ? error.message : null }
+}
+
+/** Cancel a follow-up entirely (clears its target date). */
+export async function clearFollowup(id: string): Promise<{ error: string | null }> {
+  if (!isSupabaseConfigured()) return { error: null }
+  const { error } = await getSupabase()
+    .from('evoluciones')
+    .update({ next_followup: null, updated_at: new Date().toISOString() })
+    .eq('id', id)
+  return { error: error ? error.message : null }
 }

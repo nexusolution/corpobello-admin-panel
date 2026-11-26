@@ -105,6 +105,13 @@ const SidebarContent: MenuItem[] = [
         url: '/fichas',
       },
       {
+        name: 'Seguimientos',
+        nameKey: 'sidebar.followups',
+        icon: 'solar:calendar-search-line-duotone',
+        id: uniqueId(),
+        url: '/seguimientos',
+      },
+      {
         name: 'Consentimientos',
         nameKey: 'sidebar.consents',
         icon: 'solar:document-text-line-duotone',

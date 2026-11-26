@@ -1685,6 +1685,9 @@ export function PatientDetail({ id }: { id: string }) {
     if (p.get('from') === 'fichas') {
       return { href: '/fichas', label: t('fichas.title') }
     }
+    if (p.get('from') === 'seguimientos') {
+      return { href: '/seguimientos', label: t('followups.title') }
+    }
     return { href: '/pacientes', label: t('patientDetail.breadcrumb') }
   })()
 
