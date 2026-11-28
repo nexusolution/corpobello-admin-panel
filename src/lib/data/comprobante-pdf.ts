@@ -3,6 +3,7 @@
 // client-side; jsPDF is dynamically imported so it stays out of the main bundle.
 
 import { getSupabase, isSupabaseConfigured } from '@/lib/supabase/client'
+import { fichaSchemaFor } from '@/lib/data/ficha-schemas'
 
 const MEDIA_BUCKET = 'patient-media'
 
@@ -73,7 +74,7 @@ export async function generateComprobante(
   const { data, error } = await supabase
     .from('evoluciones')
     .select(
-      'id, session_date, treatment_slug, notes, signed_at, next_followup, ' +
+      'id, session_date, treatment_slug, notes, signed_at, next_followup, clinical_params, ' +
         'patient:patient_id (full_name), professional:professional_id (display_name), ' +
         'turno:calendar_event_id (sucursal, total_amount, deposit_amount, deposit_status)',
     )
@@ -152,6 +153,19 @@ export async function generateComprobante(
   optionalField('Depósito aplicado', formatMoney(depositApplied))
   optionalField('Saldo', formatMoney(saldo))
   optionalField('Próximo seguimiento', formatDay(row.next_followup))
+
+  // Parámetros clínicos de la ficha específica del tratamiento (equipo, fluencia, …).
+  const params =
+    row.clinical_params && typeof row.clinical_params === 'object'
+      ? (row.clinical_params as Record<string, string>)
+      : null
+  if (params) {
+    const schema = fichaSchemaFor(row.treatment_slug)
+    const labelFor = (k: string) => schema.find((f) => f.key === k)?.label ?? k
+    for (const [k, v] of Object.entries(params)) {
+      if (v && String(v).trim()) optionalField(labelFor(k), String(v))
+    }
+  }
 
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(10)

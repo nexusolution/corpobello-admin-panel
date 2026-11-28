@@ -17,9 +17,10 @@ import { computeAge } from '@/lib/age'
 import { whatsappWebHref } from '@/lib/utils'
 import {
   fetchPatientEvoluciones,
-  followupState,
+  followupBucket,
   type Evolucion,
 } from '@/lib/data/evoluciones'
+import { fichaSchemaFor } from '@/lib/data/ficha-schemas'
 import { generateComprobante } from '@/lib/data/comprobante-pdf'
 import { EvolucionForm } from './evolucion-form'
 import {
@@ -619,19 +620,44 @@ function prettySlug(slug: string | null): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1)
 }
 
-function FollowupChip({ dateStr, t, locale }: { dateStr: string; t: TFn; locale: string }) {
-  const st = followupState(dateStr)
-  if (!st) return null
+// Follow-up chip for the ficha. Uses followupBucket (NOT date-only followupState)
+// so a follow-up marked done in /seguimientos shows "Hecho" here too, instead of
+// still reading "próximo" (Andrés round-2 #5: both places must agree).
+// Structured per-treatment clinical parameters saved on an evolución (round-2 #5),
+// labelled via the treatment's schema. Nothing renders for a free-text-only ficha.
+function ClinicalParamsList({ ev }: { ev: Evolucion }) {
+  const params = ev.clinicalParams
+  if (!params) return null
+  const schema = fichaSchemaFor(ev.treatmentSlug)
+  const labelFor = (k: string) => schema.find((f) => f.key === k)?.label ?? k
+  const entries = Object.entries(params).filter(([, v]) => v && String(v).trim())
+  if (entries.length === 0) return null
+  return (
+    <div className='mt-2 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1'>
+      {entries.map(([k, v]) => (
+        <div key={k} className='text-xs'>
+          <span className='text-link dark:text-darklink'>{labelFor(k)}: </span>
+          <span className='text-dark dark:text-white font-medium break-words'>{v}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function FollowupChip({ ev, t, locale }: { ev: Evolucion; t: TFn; locale: string }) {
+  const b = followupBucket(ev)
+  if (!b) return null
   const map = {
-    vencido: { cls: 'bg-lighterror text-error', key: 'ficha.followup.overdue' as TranslationKey },
-    proximo: { cls: 'bg-lightwarning text-warning', key: 'ficha.followup.soon' as TranslationKey },
-    programado: { cls: 'bg-lightprimary text-primary', key: 'ficha.followup.scheduled' as TranslationKey },
+    vencido: { cls: 'bg-lighterror text-error', icon: 'solar:calendar-line-duotone', key: 'ficha.followup.overdue' as TranslationKey },
+    proximo: { cls: 'bg-lightwarning text-warning', icon: 'solar:calendar-line-duotone', key: 'ficha.followup.soon' as TranslationKey },
+    programado: { cls: 'bg-lightprimary text-primary', icon: 'solar:calendar-line-duotone', key: 'ficha.followup.scheduled' as TranslationKey },
+    hecho: { cls: 'bg-lightsuccess text-success', icon: 'solar:check-circle-line-duotone', key: 'ficha.followup.done' as TranslationKey },
   }
-  const m = map[st]
+  const m = map[b]
   return (
     <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium ${m.cls}`}>
-      <Icon icon='solar:calendar-line-duotone' height={12} width={12} />
-      {t(m.key)} · {formatDate(`${dateStr}T00:00:00`, locale)}
+      <Icon icon={m.icon} height={12} width={12} />
+      {t(m.key)}{ev.nextFollowup ? ` · ${formatDate(`${ev.nextFollowup}T00:00:00`, locale)}` : ''}
     </span>
   )
 }
@@ -652,9 +678,10 @@ function FichaCompareColumn({ ev, t, locale }: { ev: Evolucion; t: TFn; locale: 
           {t('ficha.form.notes')}
         </p>
         <p className='text-sm text-dark dark:text-white whitespace-pre-wrap break-words'>
-          {ev.notes || '—'}
+          {ev.notes || t('ficha.form.noNotes')}
         </p>
       </div>
+      <ClinicalParamsList ev={ev} />
       {ev.photos && ev.photos.length > 0 && (
         <div className='flex flex-wrap gap-1.5'>
           {ev.photos.map((p) => (
@@ -700,8 +727,10 @@ function FichaCompareDialog({
 
   const a = rows.find((r) => r.id === aId)
   const b = rows.find((r) => r.id === bId)
+  // Include time + professional so two evoluciones of the same treatment on the
+  // same date are distinguishable in the dropdown (Andrés round-2 #4-comparación).
   const label = (ev: Evolucion) =>
-    `${formatDate(ev.sessionDate, locale)}${ev.treatmentSlug ? ` · ${prettySlug(ev.treatmentSlug)}` : ''}`
+    `${formatDateTime(ev.sessionDate, locale)}${ev.treatmentSlug ? ` · ${prettySlug(ev.treatmentSlug)}` : ''}${ev.professionalName ? ` · ${ev.professionalName}` : ''}`
   const selectCls =
     'w-full px-2 py-1.5 rounded-md border border-border dark:border-darkborder bg-background text-sm text-dark dark:text-white focus:outline-none focus:border-primary transition-colors'
 
@@ -755,6 +784,9 @@ function FichaTab({
   const [prefill, setPrefill] = useState<
     { treatmentSlug?: string; professionalId?: string; notes?: string; nextFollowup?: string } | undefined
   >(undefined)
+  // "Copiar de anterior" opens the new ficha with the compare panel already shown
+  // (Andrés round-2 #5), instead of pre-filling the clinical content.
+  const [startCompare, setStartCompare] = useState(false)
   const [compareOpen, setCompareOpen] = useState(false)
   const [regeneratingId, setRegeneratingId] = useState<string | null>(null)
   const [highlightId, setHighlightId] = useState<string | null>(null)
@@ -797,11 +829,13 @@ function FichaTab({
   function openNew() {
     setEditing(null)
     setPrefill(undefined)
+    setStartCompare(false)
     setFormOpen(true)
   }
-  // "Copiar de anterior": open a NEW ficha pre-filled from the most recent one
-  // (rows are newest-first), so the profesional only edits what changed. Photos,
-  // date and turno link are intentionally NOT copied.
+  // "Copiar de anterior" (Andrés round-2 #5): open a NEW ficha with EMPTY clinical
+  // fields and only the admin data autofilled (treatment + professional). The
+  // previous ficha is shown in the side panel so each field can be copied one by
+  // one. Notes, photos, dates, follow-up and the turno link are NOT pre-copied.
   function openCopy() {
     const last = rows[0]
     if (!last) return
@@ -809,14 +843,14 @@ function FichaTab({
     setPrefill({
       ...(last.treatmentSlug ? { treatmentSlug: last.treatmentSlug } : {}),
       ...(last.professionalId ? { professionalId: last.professionalId } : {}),
-      ...(last.notes ? { notes: last.notes } : {}),
-      ...(last.nextFollowup ? { nextFollowup: last.nextFollowup } : {}),
     })
+    setStartCompare(true)
     setFormOpen(true)
   }
   function openEdit(ev: Evolucion) {
     setEditing(ev)
     setPrefill(undefined)
+    setStartCompare(false)
     setFormOpen(true)
   }
   // Recover a closed session whose comprobante PDF is missing (the generation at
@@ -915,6 +949,7 @@ function FichaTab({
                   {ev.notes}
                 </p>
               )}
+              <ClinicalParamsList ev={ev} />
               {ev.photos && ev.photos.length > 0 && (
                 <div className='mt-2 flex flex-wrap gap-2'>
                   {ev.photos.map((p) => (
@@ -932,7 +967,7 @@ function FichaTab({
               )}
               <div className='mt-2 flex flex-wrap items-center gap-2'>
                 {ev.nextFollowup && (
-                  <FollowupChip dateStr={ev.nextFollowup} t={t} locale={locale} />
+                  <FollowupChip ev={ev} t={t} locale={locale} />
                 )}
                 {ev.pdfUrl ? (
                   <a
@@ -969,6 +1004,7 @@ function FichaTab({
         onSaved={() => void reload()}
         patientId={patientId}
         evolucion={editing}
+        startCompare={startCompare}
         {...(prefill && { prefill })}
       />
       <FichaCompareDialog

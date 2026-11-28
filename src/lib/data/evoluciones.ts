@@ -39,6 +39,9 @@ export type Evolucion = {
   nextFollowup: string | null // 'YYYY-MM-DD'
   followupCompletedAt: string | null // ISO; set = seguimiento clínico resuelto
   followupNote: string | null // resultado del seguimiento
+  // Structured per-treatment clinical parameters (equipo, fluencia, …), keyed by
+  // field slug (see ficha-schemas.ts). Null/empty for free-text-only treatments.
+  clinicalParams: Record<string, string> | null
   createdAt: string
   photos?: EvolucionPhoto[]
   pdfUrl?: string | null // signed URL for the comprobante PDF, when generated
@@ -52,11 +55,12 @@ export type EvolucionDraft = {
   sessionDate?: string
   notes?: string | null
   nextFollowup?: string | null
+  clinicalParams?: Record<string, string> | null
 }
 
 const SELECT =
   'id, patient_id, professional_id, calendar_event_id, treatment_slug, session_date, ' +
-  'notes, status, signed_at, pdf_path, next_followup, followup_completed_at, followup_note, created_at, ' +
+  'notes, status, signed_at, pdf_path, next_followup, followup_completed_at, followup_note, clinical_params, created_at, ' +
   'patient:patient_id (full_name, whatsapp_phone), professional:professional_id (display_name)'
 
 function embedded<T>(rel: T | T[] | null | undefined): T | null {
@@ -85,6 +89,10 @@ function mapRow(row: any): Evolucion {
     nextFollowup: row.next_followup ?? null,
     followupCompletedAt: row.followup_completed_at ?? null,
     followupNote: row.followup_note ?? null,
+    clinicalParams:
+      row.clinical_params && typeof row.clinical_params === 'object'
+        ? (row.clinical_params as Record<string, string>)
+        : null,
     createdAt: row.created_at,
   }
 }
@@ -152,6 +160,7 @@ export async function createEvolucion(
       ...(draft.sessionDate && { session_date: draft.sessionDate }),
       notes: draft.notes ?? null,
       next_followup: draft.nextFollowup ?? null,
+      clinical_params: draft.clinicalParams ?? null,
       status: 'borrador',
     })
     .select('id')
@@ -173,6 +182,7 @@ export async function updateEvolucion(
   if (patch.calendarEventId !== undefined) body.calendar_event_id = patch.calendarEventId
   if (patch.sessionDate !== undefined) body.session_date = patch.sessionDate
   if (patch.nextFollowup !== undefined) body.next_followup = patch.nextFollowup
+  if (patch.clinicalParams !== undefined) body.clinical_params = patch.clinicalParams
   const { error } = await getSupabase().from('evoluciones').update(body).eq('id', id)
   return { error: error ? error.message : null }
 }
@@ -297,6 +307,56 @@ export async function closeEvolucion(id: string): Promise<{ error: string | null
     }
   }
   return { error: null }
+}
+
+// A turno the ficha can be linked to, so closing the evolución marks it
+// "atendido" and the comprobante pulls its económico (Andrés round-2 #3/#2). All
+// roles may read calendar_events (is_operator covers profesional), so this works
+// for every role that files a ficha.
+export type PatientTurnoOption = {
+  id: string
+  startsAt: string
+  treatmentSlug: string | null
+  status: string
+  // Whether this turno already has an evolución linked (to warn about duplicates
+  // without hard-blocking a legitimate second treatment in the same visit, #4).
+  hasEvolucion: boolean
+}
+
+/** The patient's recent/upcoming turnos (excluding cancelado/ausente), newest
+ *  first, flagged with whether each already carries an evolución. Used by the
+ *  ficha form's optional "Turno" selector. */
+export async function fetchPatientTurnoOptions(
+  patientId: string,
+): Promise<PatientTurnoOption[]> {
+  if (!isSupabaseConfigured()) return []
+  const { data, error } = await getSupabase()
+    .from('calendar_events')
+    .select('id, starts_at, status, treatment_slug')
+    .eq('patient_id', patientId)
+    .not('status', 'in', '(cancelado,ausente)')
+    .order('starts_at', { ascending: false })
+    .limit(30)
+  if (error || !data) return []
+  const turnos = data as any[]
+  const ids = turnos.map((r) => r.id as string)
+  const linked = new Set<string>()
+  if (ids.length > 0) {
+    const { data: evs } = await getSupabase()
+      .from('evoluciones')
+      .select('calendar_event_id')
+      .in('calendar_event_id', ids)
+    for (const e of (evs as any[]) ?? []) {
+      if (e.calendar_event_id) linked.add(e.calendar_event_id as string)
+    }
+  }
+  return turnos.map((r) => ({
+    id: r.id,
+    startsAt: r.starts_at,
+    treatmentSlug: r.treatment_slug ?? null,
+    status: r.status,
+    hasEvolucion: linked.has(r.id),
+  }))
 }
 
 /** The evolution linked to an agenda turno (its calendar_event_id), if any — most
