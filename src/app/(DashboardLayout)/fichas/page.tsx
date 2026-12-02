@@ -71,7 +71,8 @@ function Row({ ev, t, locale }: { ev: Evolucion; t: TFn; locale: string }) {
           {ev.patientName || t('fichas.noPatient')}
         </p>
         <p className='text-xs text-link dark:text-darklink truncate'>
-          {ev.treatmentSlug ? prettySlug(ev.treatmentSlug) : t('ficha.session')}
+          {ev.treatmentSlug ? ev.treatmentLabel || prettySlug(ev.treatmentSlug) : t('ficha.session')}
+          {ev.sessionNumber ? ` · ${t('ficha.sessionNumber', { n: String(ev.sessionNumber) })}` : ''}
           {' · '}
           {formatDate(ev.sessionDate, locale)}
           {ev.professionalName ? ` · ${ev.professionalName}` : ''}

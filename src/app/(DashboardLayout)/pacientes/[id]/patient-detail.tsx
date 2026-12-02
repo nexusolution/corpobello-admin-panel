@@ -620,6 +620,18 @@ function prettySlug(slug: string | null): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1)
 }
 
+// Nombre a mostrar de una evolución: el nombre del catálogo (si se resolvió),
+// con caída al slug prettificado, y "Sesión N" del tratamiento cuando se pudo
+// calcular. Sin tratamiento → etiqueta genérica de sesión.
+function evolucionTitle(ev: Evolucion, t: TFn): string {
+  const base = ev.treatmentSlug
+    ? ev.treatmentLabel || prettySlug(ev.treatmentSlug)
+    : t('ficha.session')
+  return ev.sessionNumber
+    ? `${base} · ${t('ficha.sessionNumber', { n: String(ev.sessionNumber) })}`
+    : base
+}
+
 // Follow-up chip for the ficha. Uses followupBucket (NOT date-only followupState)
 // so a follow-up marked done in /seguimientos shows "Hecho" here too, instead of
 // still reading "próximo" (Andrés round-2 #5: both places must agree).
@@ -667,7 +679,7 @@ function FichaCompareColumn({ ev, t, locale }: { ev: Evolucion; t: TFn; locale: 
   return (
     <div className='rounded-md border border-border dark:border-darkborder p-3 space-y-2'>
       <p className='text-sm font-semibold text-dark dark:text-white'>
-        {ev.treatmentSlug ? prettySlug(ev.treatmentSlug) : t('ficha.session')}
+        {evolucionTitle(ev, t)}
       </p>
       <p className='text-xs text-link dark:text-darklink'>
         {formatDateTime(ev.sessionDate, locale)}
@@ -730,7 +742,7 @@ function FichaCompareDialog({
   // Include time + professional so two evoluciones of the same treatment on the
   // same date are distinguishable in the dropdown (Andrés round-2 #4-comparación).
   const label = (ev: Evolucion) =>
-    `${formatDateTime(ev.sessionDate, locale)}${ev.treatmentSlug ? ` · ${prettySlug(ev.treatmentSlug)}` : ''}${ev.professionalName ? ` · ${ev.professionalName}` : ''}`
+    `${formatDateTime(ev.sessionDate, locale)}${ev.treatmentSlug ? ` · ${ev.treatmentLabel || prettySlug(ev.treatmentSlug)}` : ''}${ev.sessionNumber ? ` · ${t('ficha.sessionNumber', { n: String(ev.sessionNumber) })}` : ''}${ev.professionalName ? ` · ${ev.professionalName}` : ''}`
   const selectCls =
     'w-full px-2 py-1.5 rounded-md border border-border dark:border-darkborder bg-background text-sm text-dark dark:text-white focus:outline-none focus:border-primary transition-colors'
 
@@ -921,7 +933,7 @@ function FichaTab({
               }`}>
               <div className='flex items-center justify-between gap-2 mb-1'>
                 <p className='text-sm font-medium text-dark dark:text-white truncate'>
-                  {ev.treatmentSlug ? prettySlug(ev.treatmentSlug) : t('ficha.session')}
+                  {evolucionTitle(ev, t)}
                 </p>
                 <div className='flex items-center gap-2 shrink-0'>
                   {!closed && (

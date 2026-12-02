@@ -4,6 +4,7 @@
 
 import { getSupabase, isSupabaseConfigured } from '@/lib/supabase/client'
 import { fichaSchemaFor } from '@/lib/data/ficha-schemas'
+import { paymentMethodLabel } from '@/lib/data/evoluciones'
 
 const MEDIA_BUCKET = 'patient-media'
 
@@ -74,9 +75,9 @@ export async function generateComprobante(
   const { data, error } = await supabase
     .from('evoluciones')
     .select(
-      'id, session_date, treatment_slug, notes, signed_at, next_followup, clinical_params, ' +
+      'id, patient_id, session_date, treatment_slug, notes, signed_at, next_followup, clinical_params, payment_method, ' +
         'patient:patient_id (full_name), professional:professional_id (display_name), ' +
-        'turno:calendar_event_id (sucursal, total_amount, deposit_amount, deposit_status)',
+        'turno:calendar_event_id (sucursal, total_amount, deposit_amount, deposit_status, laser_zones, body_zones)',
     )
     .eq('id', evolucionId)
     .maybeSingle()
@@ -90,12 +91,14 @@ export async function generateComprobante(
     embedded<{ display_name: string | null }>(row.professional)?.display_name?.trim() ||
     'Sin asignar'
 
-  // Económico + sucursal se toman del turno vinculado (agenda ↔ ficha), cuando existe.
+  // Económico + sucursal + zonas se toman del turno vinculado (agenda ↔ ficha).
   const turno = embedded<{
     sucursal: string | null
     total_amount: number | string | null
     deposit_amount: number | string | null
     deposit_status: string | null
+    laser_zones: string[] | null
+    body_zones: string[] | null
   }>(row.turno)
   const sucursal = prettySucursal(turno?.sucursal ?? null)
   const importe = toNum(turno?.total_amount)
@@ -105,10 +108,58 @@ export async function generateComprobante(
   const saldo =
     importe != null && depositApplied != null ? Math.max(0, importe - depositApplied) : null
 
+  // Zonas tratadas: láser + corporales del turno, deduplicadas (Doc 03 §9).
+  const zonasText = Array.from(
+    new Set(
+      [...(turno?.laser_zones ?? []), ...(turno?.body_zones ?? [])]
+        .map((z) => String(z).trim())
+        .filter(Boolean),
+    ),
+  ).join(', ')
+
+  // Nombre del tratamiento tomado del catálogo (treatment_catalog.label), con
+  // caída al slug prettificado.
+  let treatmentName = prettySlug(row.treatment_slug)
+  if (row.treatment_slug) {
+    const { data: tc } = await supabase
+      .from('treatment_catalog')
+      .select('label')
+      .eq('slug', row.treatment_slug)
+      .maybeSingle()
+    const label = (tc as { label: string | null } | null)?.label?.trim()
+    if (label) treatmentName = label
+  }
+
+  // Número de sesión de este tratamiento para el paciente (1 = primera). Cuenta
+  // las sesiones hasta la fecha de ésta inclusive; acotado por RLS, igual que la
+  // ficha. Best-effort: si falla, no se imprime la línea.
+  let sessionNumber: number | null = null
+  if (row.treatment_slug && row.patient_id && row.session_date) {
+    const { count } = await supabase
+      .from('evoluciones')
+      .select('id', { count: 'exact', head: true })
+      .eq('patient_id', row.patient_id)
+      .eq('treatment_slug', row.treatment_slug)
+      .lte('session_date', row.session_date)
+    if (typeof count === 'number' && count > 0) sessionNumber = count
+  }
+
   const { jsPDF } = await import('jspdf')
   const doc = new jsPDF({ unit: 'pt', format: 'a4' })
   const marginX = 48
-  let y = 64
+  const TOP_Y = 64
+  let y = TOP_Y
+
+  // Salto de página: si no entra el bloque, arranca una hoja nueva. Evita que las
+  // observaciones largas o muchos campos se corten al pie del A4.
+  const pageHeight = doc.internal.pageSize.getHeight()
+  const bottomLimit = pageHeight - 56
+  const ensureSpace = (needed: number) => {
+    if (y + needed > bottomLimit) {
+      doc.addPage()
+      y = TOP_Y
+    }
+  }
 
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(20)
@@ -124,6 +175,7 @@ export async function generateComprobante(
   y += 28
 
   const field = (label: string, value: string) => {
+    ensureSpace(40)
     doc.setFont('helvetica', 'bold')
     doc.setFontSize(10)
     doc.setTextColor(120, 130, 150)
@@ -145,11 +197,15 @@ export async function generateComprobante(
   field('Paciente', patientName)
   field('Profesional', professionalName)
   optionalField('Sucursal', sucursal)
-  field('Tratamiento', prettySlug(row.treatment_slug))
+  field('Tratamiento', treatmentName)
+  optionalField('Zonas', zonasText)
+  optionalField('Número de sesión', sessionNumber != null ? String(sessionNumber) : '')
   field('Fecha de la sesión', formatDate(row.session_date))
 
-  // Datos económicos del cierre (importe, depósito aplicado, saldo), cuando existen.
+  // Datos económicos del cierre (importe, forma de pago, depósito, saldo), cuando
+  // existen. Orden según Doc 03 §9.
   optionalField('Importe', formatMoney(importe))
+  optionalField('Forma de pago', paymentMethodLabel(row.payment_method ?? null, 'es'))
   optionalField('Depósito aplicado', formatMoney(depositApplied))
   optionalField('Saldo', formatMoney(saldo))
   optionalField('Próximo seguimiento', formatDay(row.next_followup))
@@ -167,6 +223,7 @@ export async function generateComprobante(
     }
   }
 
+  ensureSpace(16 + 15)
   doc.setFont('helvetica', 'bold')
   doc.setFontSize(10)
   doc.setTextColor(120, 130, 150)
@@ -177,10 +234,17 @@ export async function generateComprobante(
   doc.setTextColor(45, 53, 71)
   const notes = (row.notes as string | null)?.trim() || 'Sin observaciones registradas.'
   const lines = doc.splitTextToSize(notes, 499) as string[]
-  doc.text(lines, marginX, y)
-  y += lines.length * 15 + 40
+  // Una línea por vez, con salto de página, para que las observaciones largas no
+  // se corten al pie (jsPDF.text() no pagina solo).
+  for (const line of lines) {
+    ensureSpace(15)
+    doc.text(line, marginX, y)
+    y += 15
+  }
+  y += 25
 
   // Firma del profesional (atribución electrónica del cierre).
+  ensureSpace(66)
   doc.setDrawColor(200, 200, 200)
   doc.line(marginX, y, marginX + 220, y)
   y += 14
@@ -194,6 +258,7 @@ export async function generateComprobante(
   // Firma del paciente: espacio para la firma. La captura electrónica desde el
   // celular del paciente (página pública) se incorpora en el circuito de cierre
   // de la Etapa 3; hasta entonces el comprobante deja el campo listo para firmar.
+  ensureSpace(30)
   doc.setDrawColor(200, 200, 200)
   doc.line(marginX, y, marginX + 220, y)
   y += 14

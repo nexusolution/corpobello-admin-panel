@@ -7,6 +7,7 @@
 
 import { getSupabase, isSupabaseConfigured } from '@/lib/supabase/client'
 import { STATUS_COLORS } from '@/lib/data/calendar-events'
+import { fetchTreatmentCatalog } from '@/lib/data/treatment-catalog'
 
 // Session photos live in the same private bucket as bot patient photos (0026),
 // under an evoluciones/<id>/ prefix, shown via short-lived signed URLs.
@@ -14,6 +15,27 @@ const MEDIA_BUCKET = 'patient-media'
 const SIGNED_URL_TTL_SECONDS = 60 * 60
 
 export type EvolucionStatus = 'borrador' | 'cerrada'
+
+// Formas de pago del cierre (Doc 03 §9). El slug es estable y se guarda en la
+// base; la etiqueta visible se resuelve por locale. No es contenido clínico ni
+// precios: es la vía de cobro, ajustable si el cliente pide otras opciones.
+export const PAYMENT_METHODS: { value: string; es: string; en: string }[] = [
+  { value: 'efectivo', es: 'Efectivo', en: 'Cash' },
+  { value: 'transferencia', es: 'Transferencia', en: 'Bank transfer' },
+  { value: 'debito', es: 'Débito', en: 'Debit card' },
+  { value: 'credito', es: 'Crédito', en: 'Credit card' },
+  { value: 'mercadopago', es: 'Mercado Pago', en: 'Mercado Pago' },
+  { value: 'otro', es: 'Otro', en: 'Other' },
+]
+
+// Etiqueta visible de una forma de pago. Cae al propio valor si es desconocido
+// (p. ej. un dato viejo), así nunca se pierde lo guardado.
+export function paymentMethodLabel(value: string | null, locale: string): string {
+  if (!value) return ''
+  const m = PAYMENT_METHODS.find((p) => p.value === value)
+  if (!m) return value
+  return locale === 'en' ? m.en : m.es
+}
 
 export type EvolucionPhoto = {
   id: string
@@ -42,9 +64,18 @@ export type Evolucion = {
   // Structured per-treatment clinical parameters (equipo, fluencia, …), keyed by
   // field slug (see ficha-schemas.ts). Null/empty for free-text-only treatments.
   clinicalParams: Record<string, string> | null
+  // Forma de pago del cierre (slug estable; ver PAYMENT_METHODS). Null sin dato.
+  paymentMethod: string | null
   createdAt: string
   photos?: EvolucionPhoto[]
   pdfUrl?: string | null // signed URL for the comprobante PDF, when generated
+  // Número de sesión de ESTE tratamiento dentro de la historia del paciente
+  // (1 = primera), calculado sobre las filas cargadas. Null cuando no hay
+  // tratamiento. Queda acotado por RLS, igual que la lista y el comprobante.
+  sessionNumber?: number | null
+  // Nombre del tratamiento tomado del catálogo (treatment_catalog.label). La UI
+  // cae al slug prettificado cuando no se pudo resolver.
+  treatmentLabel?: string | null
 }
 
 export type EvolucionDraft = {
@@ -56,11 +87,12 @@ export type EvolucionDraft = {
   notes?: string | null
   nextFollowup?: string | null
   clinicalParams?: Record<string, string> | null
+  paymentMethod?: string | null
 }
 
 const SELECT =
   'id, patient_id, professional_id, calendar_event_id, treatment_slug, session_date, ' +
-  'notes, status, signed_at, pdf_path, next_followup, followup_completed_at, followup_note, clinical_params, created_at, ' +
+  'notes, status, signed_at, pdf_path, next_followup, followup_completed_at, followup_note, clinical_params, payment_method, created_at, ' +
   'patient:patient_id (full_name, whatsapp_phone), professional:professional_id (display_name)'
 
 function embedded<T>(rel: T | T[] | null | undefined): T | null {
@@ -93,6 +125,7 @@ function mapRow(row: any): Evolucion {
       row.clinical_params && typeof row.clinical_params === 'object'
         ? (row.clinical_params as Record<string, string>)
         : null,
+    paymentMethod: row.payment_method ?? null,
     createdAt: row.created_at,
   }
 }
@@ -115,6 +148,53 @@ export function followupState(dateStr: string | null): FollowupState | null {
 
 type Result<T> = { data: T; error: string | null }
 
+// Asigna a cada evolución su número de sesión dentro de la historia del paciente
+// para el MISMO tratamiento (1 = la más antigua), calculado sobre las filas
+// dadas. Puro, muta en el lugar. Las filas sin tratamiento quedan en null. Como
+// las filas ya vienen acotadas por RLS, el número refleja las sesiones que el
+// rol puede ver (la misma base que usan la ficha y el comprobante).
+function computeSessionNumbers(rows: Evolucion[]): void {
+  const groups = new Map<string, Evolucion[]>()
+  for (const r of rows) {
+    if (!r.treatmentSlug) {
+      r.sessionNumber = null
+      continue
+    }
+    const key = `${r.patientId}::${r.treatmentSlug}`
+    const g = groups.get(key)
+    if (g) g.push(r)
+    else groups.set(key, [r])
+  }
+  for (const g of groups.values()) {
+    // Orden ascendente por fecha de sesión; desempate estable por created_at.
+    g.sort((a, b) => {
+      const d = a.sessionDate.localeCompare(b.sessionDate)
+      if (d !== 0) return d
+      return a.createdAt.localeCompare(b.createdAt)
+    })
+    g.forEach((r, i) => {
+      r.sessionNumber = i + 1
+    })
+  }
+}
+
+// Resuelve el nombre de catálogo (treatment_catalog.label) para los slugs de las
+// filas, con una sola consulta, en el lugar. Best-effort: si falla, la UI cae al
+// slug prettificado.
+async function attachTreatmentLabels(rows: Evolucion[]): Promise<void> {
+  if (rows.length === 0) return
+  try {
+    const { data } = await fetchTreatmentCatalog()
+    if (data.length === 0) return
+    const labels = new Map(data.map((it) => [it.slug, it.label]))
+    for (const r of rows) {
+      if (r.treatmentSlug) r.treatmentLabel = labels.get(r.treatmentSlug) ?? null
+    }
+  } catch {
+    // dejamos treatmentLabel sin definir → la UI usa el slug prettificado
+  }
+}
+
 /** A patient's clinical history, newest session first (for the ficha tab). */
 export async function fetchPatientEvoluciones(
   patientId: string,
@@ -127,7 +207,8 @@ export async function fetchPatientEvoluciones(
     .order('session_date', { ascending: false })
   if (error) return { data: [], error: error.message }
   const rows = (data as any[]).map(mapRow)
-  await attachEvolucionPhotos(rows)
+  computeSessionNumbers(rows)
+  await Promise.all([attachEvolucionPhotos(rows), attachTreatmentLabels(rows)])
   return { data: rows, error: null }
 }
 
@@ -141,7 +222,8 @@ export async function fetchEvoluciones(): Promise<Result<Evolucion[]>> {
     .order('session_date', { ascending: false })
   if (error) return { data: [], error: error.message }
   const rows = (data as any[]).map(mapRow)
-  await attachEvolucionPhotos(rows)
+  computeSessionNumbers(rows)
+  await Promise.all([attachEvolucionPhotos(rows), attachTreatmentLabels(rows)])
   return { data: rows, error: null }
 }
 
@@ -161,6 +243,7 @@ export async function createEvolucion(
       notes: draft.notes ?? null,
       next_followup: draft.nextFollowup ?? null,
       clinical_params: draft.clinicalParams ?? null,
+      payment_method: draft.paymentMethod ?? null,
       status: 'borrador',
     })
     .select('id')
@@ -183,6 +266,7 @@ export async function updateEvolucion(
   if (patch.sessionDate !== undefined) body.session_date = patch.sessionDate
   if (patch.nextFollowup !== undefined) body.next_followup = patch.nextFollowup
   if (patch.clinicalParams !== undefined) body.clinical_params = patch.clinicalParams
+  if (patch.paymentMethod !== undefined) body.payment_method = patch.paymentMethod
   const { error } = await getSupabase().from('evoluciones').update(body).eq('id', id)
   return { error: error ? error.message : null }
 }

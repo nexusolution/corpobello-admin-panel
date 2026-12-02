@@ -23,6 +23,7 @@ import {
   deleteEvolucionMedia,
   fetchPatientTurnoOptions,
   fetchPatientEvoluciones,
+  PAYMENT_METHODS,
   type Evolucion,
   type EvolucionPhoto,
   type PatientTurnoOption,
@@ -342,6 +343,7 @@ export function EvolucionForm({
   const [notes, setNotes] = useState('')
   // Structured per-treatment clinical parameters (round-2 #5), keyed by field slug.
   const [clinicalParams, setClinicalParams] = useState<Record<string, string>>({})
+  const [paymentMethod, setPaymentMethod] = useState('')
   const [nextFollowup, setNextFollowup] = useState('')
   const [saving, setSaving] = useState(false)
   const [existingPhotos, setExistingPhotos] = useState<EvolucionPhoto[]>([])
@@ -395,6 +397,7 @@ export function EvolucionForm({
     // Structured params come only from the record being edited; a NEW ficha (incl.
     // "copiar de anterior") starts empty and is filled per-field from the panel.
     setClinicalParams(evolucion?.clinicalParams ?? {})
+    setPaymentMethod(evolucion?.paymentMethod ?? '')
     setNextFollowup(evolucion?.nextFollowup ?? prefill?.nextFollowup ?? '')
     setExistingPhotos(evolucion?.photos ?? [])
     setNewFiles([])
@@ -499,6 +502,7 @@ export function EvolucionForm({
       calendarEventId: calendarEventId || null,
       sessionDate: dateTimeToIso(sessionDate, sessionTime),
       notes: notes.trim() || null,
+      paymentMethod: paymentMethod || null,
       nextFollowup: nextFollowup || null,
       // Persist only the treatment's defined fields that have a value.
       clinicalParams: (() => {
@@ -732,6 +736,18 @@ export function EvolucionForm({
                 className={`${FIELD_CLS} w-28 cursor-pointer`}
               />
             </div>
+          </div>
+
+          <div>
+            <FieldLabel icon='solar:card-line-duotone'>{t('ficha.form.paymentMethod')}</FieldLabel>
+            <SelectField value={paymentMethod} onChange={setPaymentMethod}>
+              <option value=''>{t('ficha.form.none')}</option>
+              {PAYMENT_METHODS.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {locale === 'en' ? p.en : p.es}
+                </option>
+              ))}
+            </SelectField>
           </div>
 
           {/* Compare-while-editing: pick which past ficha is the copy source. */}
